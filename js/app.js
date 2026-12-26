@@ -76,7 +76,15 @@ function save(){
  });
 }
 guest();
-const start=api('me').then(s=>{if(s.user)accountState(s)}).catch(e=>tell(e.message)).finally(paint);
+let phoneOnly=false;
+const start=api('me').then(s=>{
+ phoneOnly=!!s.phoneOnly;
+ if(s.user)accountState(s);
+}).catch(()=>{phoneOnly=true}).finally(paint);
+function phoneOrder(){
+ show('phone','Telefon orqali ijara',(cart?cartSummary(cart)+moneyRow('Ijara jami',quote(cart)):'')+
+ '<p>Hozir profilga kirish vaqtincha yopiq. Buyurtma berish uchun bizga qo‘ng‘iroq qiling.</p><a class="service" href="tel:+998773551151">+998 77 355-11-51</a><a class="service" href="tel:+998997958585">+998 99 795-85-85</a>');
+}
 
 function badge(id,n){$(id).textContent=n;$(id).hidden=!n}
 function paint(){
@@ -185,6 +193,7 @@ function profile(){
  ${btn('logout','Profildan chiqish','text logout')}`);
 }
 function auth(register){
+ if(phoneOnly)return phoneOrder();
  show('auth',register?'Ro‘yxatdan o‘tish':'Kirish',`
  ${afterLogin?'<p class="sub">Buyurtmani yakunlash uchun profilingizga kiring yoki ro‘yxatdan o‘ting.</p>':''}
  <form id="${register?'register':'login'}">

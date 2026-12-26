@@ -1,5 +1,5 @@
 import {createServer} from 'node:http';
-import {DatabaseSync} from 'node:sqlite';
+
 import {randomBytes,scrypt,timingSafeEqual,createHash} from 'node:crypto';
 import {promisify} from 'node:util';
 import {readFileSync,mkdirSync,existsSync,statSync} from 'node:fs';
@@ -11,17 +11,43 @@ const root=fileURLToPath(new URL('./',import.meta.url));
 const derive=promisify(scrypt);
 const types={'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/javascript','.webp':'image/webp','.png':'image/png','.svg':'image/svg+xml','.glb':'model/gltf-binary','.ttf':'font/ttf','.txt':'text/plain; charset=utf-8'};
 const port=Number(process.env.PORT||3478);
-const publicUrl=process.env.SITE_URL?new URL(process.env.SITE_URL).origin:`http://localhost:${port}`;
+const site=process.env.SITE_URL||(process.env.VERCEL?'https://'+(process.env.VERCEL_PROJECT_PRODUCTION_URL||process.env.VERCEL_URL||'play-day-neon.vercel.app'):null);
+const publicUrl=site?new URL(site).origin:`http://localhost:${port}`;
 const secure=publicUrl.startsWith('https://');
-const dbFile=process.env.PLAYDAY_DB||join(root,'data/playday.sqlite');
-mkdirSync(join(root,'data'),{recursive:true});
-const db=new DatabaseSync(dbFile);
-db.exec(`PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
- CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT NOT NULL,phone TEXT NOT NULL UNIQUE,email TEXT UNIQUE,secret TEXT NOT NULL,favorites TEXT NOT NULL DEFAULT '[]',cart TEXT);
+const schema=` CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT NOT NULL,phone TEXT NOT NULL UNIQUE,email TEXT UNIQUE,secret TEXT NOT NULL,favorites TEXT NOT NULL DEFAULT '[]',cart TEXT);
  CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,uid INTEGER REFERENCES users(id),expires INTEGER);
- CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY,uid INTEGER REFERENCES users(id),created INTEGER,details TEXT NOT NULL,total INTEGER NOT NULL,requested TEXT NOT NULL,address TEXT NOT NULL,note TEXT NOT NULL,requestId TEXT,UNIQUE(uid,requestId));`);
-const get=(sql,...args)=>db.prepare(sql).get(...args);
-const run=(sql,...args)=>db.prepare(sql).run(...args);
+ CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY,uid INTEGER REFERENCES users(id),created INTEGER,details TEXT NOT NULL,total INTEGER NOT NULL,requested TEXT NOT NULL,address TEXT NOT NULL,note TEXT NOT NULL,requestId TEXT,UNIQUE(uid,requestId));`;
+let connecting;
+async function connect(){
+ if(process.env.TURSO_DATABASE_URL && process.env.TURSO_AUTH_TOKEN){
+  const {createClient}=await import('@libsql/client/web');
+  const client=createClient({url:process.env.TURSO_DATABASE_URL,authToken:process.env.TURSO_AUTH_TOKEN});
+  await client.executeMultiple(schema);
+  return {
+   query:(sql,args)=>client.execute({sql,args}),
+   batch:statements=>client.batch(statements,'write')
+  };
+ }
+ if(process.env.VERCEL)throw Error('Database unavailable');
+ const {DatabaseSync}=await import('node:sqlite');
+ mkdirSync(join(root,'data'),{recursive:true});
+ const db=new DatabaseSync(process.env.PLAYDAY_DB||join(root,'data/playday.sqlite'));
+ db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;'+schema);
+ return {
+  query(sql,args){
+   const stmt=db.prepare(sql);
+   return sql.startsWith('SELECT')?{rows:stmt.all(...args)}:stmt.run(...args);
+  },
+  batch(statements){
+   db.exec('BEGIN IMMEDIATE');
+   try{for(const {sql,args} of statements)db.prepare(sql).run(...args);db.exec('COMMIT')}
+   catch(e){db.exec('ROLLBACK');throw e}
+  }
+ };
+}
+const database=()=>connecting??=connect().catch(err=>{connecting=null;throw err});
+const run=async(sql,...args)=>(await database()).query(sql,args);
+const get=async(...args)=>(await run(...args)).rows[0];
 const hash=str=>createHash('sha256').update(str).digest('hex');
 const clean=(str,max=160)=>typeof str==='string'?str.trim().slice(0,max):'';
 const phoneNumber=v=>{let digits=clean(v).replace(/[\s()+-]/g,'');if(/^\d{9}$/.test(digits))digits='998'+digits;return /^998\d{9}$/.test(digits)?'+'+digits:''};
@@ -37,12 +63,12 @@ function limit(key,max){
  if(!rates.has(key)||rates.get(key).end<t)rates.set(key,{end:t+600000,count:0});
  if(++rates.get(key).count>max)reject('Urinishlar juda ko‘p. Biroz kutib qayta urinib ko‘ring.',429);
 }
-setInterval(()=>{for(const [k,v] of rates)if(v.end<Date.now())rates.delete(k);run('DELETE FROM sessions WHERE expires<?',Date.now())},600000).unref();
+setInterval(()=>{for(const [k,v] of rates)if(v.end<Date.now())rates.delete(k);if(connecting)run('DELETE FROM sessions WHERE expires<?',Date.now()).catch(()=>{})},600000).unref();
 const cookie=(sid,age)=>'pd='+sid+'; HttpOnly; SameSite=Lax; Path=/; Max-Age='+age+(secure?'; Secure':'');
-function state(uid){
+async function state(uid){
  if(!uid)return {user:null};
- const {id,name,phone,email,favorites,cart}=get('SELECT id,name,phone,email,favorites,cart FROM users WHERE id=?',uid);
- const orders=db.prepare('SELECT id,created,details,total,requested,address,note FROM orders WHERE uid=? ORDER BY id DESC').all(uid).map(o=>({...o,details:JSON.parse(o.details)}));
+ const {id,name,phone,email,favorites,cart}=await get('SELECT id,name,phone,email,favorites,cart FROM users WHERE id=?',uid);
+ const orders=(await run('SELECT id,created,details,total,requested,address,note FROM orders WHERE uid=? ORDER BY id DESC',uid)).rows.map(o=>({...o,details:JSON.parse(o.details)}));
  return {user:{id,name,phone,email},favorites:JSON.parse(favorites),cart:JSON.parse(cart),orders};
 }
 const tzDate=()=>new Date(Date.now()+5*3600000).toISOString().slice(0,10);
@@ -50,17 +76,26 @@ async function api(req,res,path){
  res.setHeader('Cache-Control','no-store');
  res.setHeader('Content-Type','application/json; charset=utf-8');
  const send=obj=>res.end(JSON.stringify(obj));
+ if(process.env.VERCEL&&(!process.env.TURSO_DATABASE_URL||!process.env.TURSO_AUTH_TOKEN)){
+  if(path==='/api/me')return send({user:null,phoneOnly:true});
+  reject('Buyurtma uchun +998 77 355-11-51 raqamiga telefon qiling.',503);
+ }
  const sid=hash(req.headers.cookie?.match(/(?:^|; *)pd=([a-f0-9]{64})(?:;|$)/)?.[1]||'');
- const uid=get('SELECT uid FROM sessions WHERE token=? AND expires>?',sid,Date.now())?.uid;
- if(path==='/api/me' && req.method==='GET')return send(state(uid));
+ const uid=(await get('SELECT uid FROM sessions WHERE token=? AND expires>?',sid,Date.now()))?.uid;
+ if(path==='/api/me' && req.method==='GET')return send(await state(uid));
  if(req.method!=='POST'||!req.headers['content-type']?.startsWith('application/json'))reject('Noto‘g‘ri so‘rov.',405);
- if(req.headers['sec-fetch-site']==='cross-site'||(req.headers.origin && req.headers.origin!==publicUrl && req.headers.origin!=='http://'+req.headers.host))reject('So‘rov rad etildi.',403);
+ if(req.headers['sec-fetch-site']==='cross-site'||(req.headers.origin && req.headers.origin!==publicUrl && req.headers.origin!==(secure?'https://':'http://')+req.headers.host))reject('So‘rov rad etildi.',403);
  let buf=[],len=0,body;
+ if(process.env.VERCEL && req.body!==undefined){
+  body=req.body;
+  if(Buffer.byteLength(JSON.stringify(body))>32768)reject('Limit',413);
+ }else{
  for await(const chunk of req){len+=chunk.length;if(len>32768)reject('So‘rov juda katta.',413);buf.push(chunk)}
  try{body=JSON.parse(Buffer.concat(buf))}catch{reject('JSON xato.')}
+ }
  if(!body||typeof body!=='object'||Array.isArray(body))reject('So‘rov xato.');
  if(path==='/api/logout'){
-   run('DELETE FROM sessions WHERE token=?',sid);res.setHeader('Set-Cookie',cookie('',0));return send({user:null});
+   await run('DELETE FROM sessions WHERE token=?',sid);res.setHeader('Set-Cookie',cookie('',0));return send({user:null});
  }
  if(path==='/api/register'||path==='/api/login'){
    const pass=body.password;
@@ -73,25 +108,25 @@ async function api(req,res,path){
    if(path==='/api/register'){
      if(!name||!phone||mail&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(mail))reject('Ism, telefon yoki emailni tekshiring.');
      const salt=randomBytes(16).toString('hex'),secret=salt+':'+(await derive(pass,salt,64)).toString('hex');
-     if(get('SELECT id FROM users WHERE phone=? OR email=?',phone,mail))reject('Bu raqam yoki email bilan profil mavjud. Kirishni tanlang.',409);
-     id=run('INSERT INTO users(name,phone,email,secret) VALUES (?,?,?,?)',name,phone,mail,secret).lastInsertRowid;
+     if(await get('SELECT id FROM users WHERE phone=? OR email=?',phone,mail))reject('Bu raqam yoki email bilan profil mavjud. Kirishni tanlang.',409);
+     id=Number((await run('INSERT INTO users(name,phone,email,secret) VALUES (?,?,?,?)',name,phone,mail,secret)).lastInsertRowid);
    }else{
-     const entry=get('SELECT id,secret FROM users WHERE email=? OR phone=?',login,phoneNumber(login));
+     const entry=await get('SELECT id,secret FROM users WHERE email=? OR phone=?',login,phoneNumber(login));
      const [salt,key]=(entry?.secret||'missing:').split(':');
      const test=await derive(pass,salt,64);
      if(!entry||!timingSafeEqual(Buffer.from(key,'hex'),test))reject('Telefon, email yoki parol noto‘g‘ri.',401);
      id=entry.id;
    }
    const token=randomBytes(32).toString('hex');
-   run('DELETE FROM sessions WHERE token=?',sid);
-   run('INSERT INTO sessions VALUES(?,?,?)',hash(token),id,Date.now()+2592000000);
-   res.setHeader('Set-Cookie',cookie(token,2592000));return send(state(id));
+   await run('DELETE FROM sessions WHERE token=?',sid);
+   await run('INSERT INTO sessions VALUES(?,?,?)',hash(token),id,Date.now()+2592000000);
+   res.setHeader('Set-Cookie',cookie(token,2592000));return send(await state(id));
  }
  if(!uid||uid!==body.uid)reject('Profilga qayta kiring.',401);
  if(path==='/api/state'){
    const {favorites,cart}=body;
    if(!Array.isArray(favorites)||favorites.some(n=>!library.has(n)))reject('O‘yin topilmadi.');
-   run('UPDATE users SET favorites=?,cart=? WHERE id=?',JSON.stringify([...new Set(favorites)]),cart===null?null:JSON.stringify(checkCart(cart)),uid);
+   await run('UPDATE users SET favorites=?,cart=? WHERE id=?',JSON.stringify([...new Set(favorites)]),cart===null?null:JSON.stringify(checkCart(cart)),uid);
    return send({ok:true});
  }
  if(path==='/api/order'){
@@ -99,16 +134,14 @@ async function api(req,res,path){
    const address=cart.pickup?'O‘zi olib ketadi':clean(body.address,250);
    const date=clean(body.date,10),note=clean(body.note,500),key=clean(body.requestId,70);
    if(!/^[a-z\d-]{15,70}$/i.test(key)||!/^\d{4}-\d{2}-\d{2}$/.test(date)||!Number.isFinite(Date.parse(date))||new Date(date).toISOString().slice(0,10)!==date||date<tzDate()||address.length<4)reject('Sana va manzilni tekshiring.');
-   if(!get('SELECT id FROM orders WHERE uid=? AND requestId=?',uid,key)){
+   if(!await get('SELECT id FROM orders WHERE uid=? AND requestId=?',uid,key)){
      limit(uid+'-orders',12);
-     db.exec('BEGIN IMMEDIATE');
-     try{
-       run('INSERT INTO orders(uid,created,details,total,requested,address,note,requestId) VALUES(?,?,?,?,?,?,?,?)',uid,Date.now(),JSON.stringify(cart),total,date,address,note,key);
-       run('UPDATE users SET cart=NULL WHERE id=?',uid);
-       db.exec('COMMIT');
-     }catch(e){db.exec('ROLLBACK');throw e}
+     await (await database()).batch([
+       {sql:'INSERT INTO orders(uid,created,details,total,requested,address,note,requestId) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(uid,requestId) DO NOTHING',args:[uid,Date.now(),JSON.stringify(cart),total,date,address,note,key]},
+       {sql:'UPDATE users SET cart=NULL WHERE id=?',args:[uid]}
+     ]);
    }
-   return send(state(uid));
+   return send(await state(uid));
  }
  reject('Topilmadi.',404);
 }
@@ -147,7 +180,7 @@ export async function handleRequest(req,res){
   res.end(JSON.stringify({error:e.status?e.message:'Server xatosi. Qayta urinib ko‘ring.'}));
  }
 }
-if(process.argv[1]===fileURLToPath(import.meta.url)){
+if(!process.env.VERCEL&&process.argv[1]===fileURLToPath(import.meta.url)){
  createServer(handleRequest).listen(port,process.env.HOST||'127.0.0.1',()=>console.log('PlayDay '+publicUrl));
 }
 
