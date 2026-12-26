@@ -45,3 +45,4 @@ Ma’lumotlar standart holda `data/playday.sqlite` fayliga tushadi. `PLAYDAY_DB`
 
 Server `SITE_URL` asosida canonical, Open Graph, `/robots.txt` va `/sitemap.xml` ni yaratadi. Domen ochilgach Google Search Console’da egalikni tasdiqlab, sitemap yuboring. Indekslash va qidiruv natijalaridagi o‘rinni Google belgilaydi.
 
+# PlayDay
